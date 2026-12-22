@@ -3,6 +3,45 @@ import Foundation
 // Pure data and rules: no UI, network or storage, so Tests/main.swift can cover it.
 // The response shapes come from ClaudeUsageBar (MIT, see LICENSE).
 
+enum Provider: String, CaseIterable, Identifiable {
+    case claude = "Claude", chatgpt = "ChatGPT", gemini = "Gemini"
+    var id: String { rawValue }
+
+    /// Also the Keychain account name and the only host the cookie is sent to.
+    var host: String {
+        switch self {
+        case .claude: return "claude.ai"
+        case .chatgpt: return "chatgpt.com"
+        case .gemini: return "gemini.google.com"
+        }
+    }
+    /// What the limits are for: ChatGPT reports them for Codex, not for text chat.
+    var product: String { self == .chatgpt ? "Codex" : rawValue }
+    var alertKey: String { self == .claude ? "lastAlert" : "lastAlert.\(rawValue.lowercased())" }
+
+    func normalize(_ raw: String) -> String? {
+        switch self {
+        case .claude: return Cookie.normalize(raw)
+        case .chatgpt: return Cookie.normalizeChatGPT(raw)
+        case .gemini: return Cookie.normalizeGemini(raw)
+        }
+    }
+}
+
+enum Failure: Error, Equatable {
+    case expired, offline, server(Int), format, verify
+
+    func message(_ provider: Provider) -> String {
+        switch self {
+        case .expired: return "\(provider.rawValue) didn't accept this cookie. Copy a fresh one and try again."
+        case .offline: return "Couldn't reach \(provider.host). Check your connection."
+        case .server(let code): return "\(provider.host) answered with an error (\(code)). Try again in a few minutes."
+        case .format: return "\(provider.rawValue) changed its usage format, so the app needs an update."
+        case .verify: return "Google wants to check it's you. Open gemini.google.com/usage in your browser, then refresh."
+        }
+    }
+}
+
 struct Limit: Equatable {
     var percent: Int
     var resetsAt: Date?
@@ -157,7 +196,52 @@ extension Parser {
     }
 }
 
+extension Parser {
+    /// nil when Google refuses this account, which is also how it answers a signed-out cookie.
+    static func gemini(_ data: Data) throws -> Usage? {
+        // Google puts )]}' before its JSON.
+        let text = String(decoding: data, as: UTF8.self)
+        let body = text.hasPrefix(")]}'") ? String(text.dropFirst(4)) : text
+        guard let chunks = try? JSONSerialization.jsonObject(with: Data(body.utf8)) as? [[String: Any]] else { throw Failure.format }
+
+        var refused = false
+        for chunk in chunks {
+            guard let fields = chunk["data"] as? [String: Any], let raw = fields["viewer"] else { continue }
+            guard let viewer = raw as? [String: Any] else { refused = true; continue }
+            let limits = viewer["if_can_see_usage_limits"]
+            let rpcs = (limits as? [String: Any])?["rpcs"] ?? viewer["rpcs"]
+            let info = (rpcs as? [String: Any])?["getUsageInfo"]
+            if let info = info as? [String: Any] {
+                guard let pools = info["pools"] as? [[String: Any]] else { throw Failure.format }
+                func limit(_ type: String, _ length: TimeInterval) -> Limit? {
+                    guard let pool = pools.first(where: { $0["poolType"] as? String == type }),
+                          let used = (pool["percentageUsed"] as? NSNumber)?.doubleValue, used.isFinite, used >= 0 else { return nil }
+                    // A fraction. Rounded down, so 99.6% isn't shown as used up.
+                    return Limit(percent: min(100, Int(used * 100 + 0.000001)),
+                                 resetsAt: date((pool["gxu"] as? [String: Any])?["windowRefreshesAt"]), length: length)
+                }
+                return Usage(session: limit("GXU_FIVE_HOURLY", Window.session), week: limit("GXU_WEEKLY", Window.week),
+                             plan: info["subscriptionTier"] as? String == "TIER1" ? "Pro" : nil)
+            }
+            // Codes 7 and 16 mean "not allowed" and "not signed in".
+            if limits is NSNull || info is NSNull {
+                let codes = (chunk["errors"] as? [[String: Any]] ?? []).compactMap {
+                    (($0["extensions"] as? [String: Any])?["status"] as? [String: Any])?["code"] as? Int
+                }
+                if codes.contains(where: { $0 == 7 || $0 == 16 }) { refused = true }
+            }
+        }
+        if refused { return nil }
+        throw Failure.format
+    }
+}
+
 enum Cookie {
+    static func normalizeGemini(_ raw: String) -> String? {
+        let text = clean(raw)
+        return value("__Secure-1PSID", in: text) == nil ? nil : text
+    }
+
     private static func clean(_ raw: String) -> String {
         let text = raw.components(separatedBy: .newlines).joined().trimmingCharacters(in: .whitespacesAndNewlines)
         return text.lowercased().hasPrefix("cookie:") ? String(text.dropFirst(7)).trimmingCharacters(in: .whitespaces) : text
@@ -251,7 +335,7 @@ struct Verdict: Equatable {
             return Verdict(title: "Plenty of room", detail: "\(usage.week?.percent ?? 0)% of this week's limit is used.")
         }
         guard let gone = Window.elapsed(resetsAt: session.resetsAt, length: session.length, now: now) else {
-            return Verdict(title: "Ready when you are", detail: "Your next \(product == "Claude" ? "message" : product + " task") starts a new \(session.noun).")
+            return Verdict(title: "Ready when you are", detail: "Your next \(product == "Codex" ? "Codex task" : "message") starts a new \(session.noun).")
         }
         guard gone >= 0.05 else {
             return Verdict(title: "Just getting started", detail: "This \(session.noun) has only just begun.")

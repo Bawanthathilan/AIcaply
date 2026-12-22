@@ -57,6 +57,20 @@ check(Parser.chatGPT(Data(#"{"detail":"x"}"#.utf8)) == nil, "unknown ChatGPT for
 let left3 = Parser.features(Data(#"{"limits_progress":[{"feature_name":"image_gen","remaining":3},{"feature_name":"some_thing","remaining":1},{"feature_name":"bad"}]}"#.utf8))
 check(left3 == [Feature(name: "Images", left: 3), Feature(name: "Some thing", left: 1)], "features left, broken entries skipped")
 
+// Gemini
+func google(_ json: String) -> Data { Data((")]}'\n\n" + json).utf8) }
+let gemini = google(#"[{"data":{"viewer":{"status":{}}}},{"data":{"viewer":{"if_can_see_usage_limits":{"rpcs":{"getUsageInfo":{"subscriptionTier":"TIER1","pools":[{"poolType":"GXU_WEEKLY","percentageUsed":0.29,"gxu":{"windowRefreshesAt":"2026-12-28T18:08:00Z"}},{"poolType":"GXU_FIVE_HOURLY","percentageUsed":0.996,"gxu":{"windowRefreshesAt":"2026-12-22T19:08:00.123456789Z"}}]}}}}}}]"#)
+let g = (try? Parser.gemini(gemini)) ?? nil
+check(g?.session?.percent == 99 && g?.session?.resetsAt != nil && g?.week == Limit(percent: 29, resetsAt: at(145), length: Window.week) && g?.plan == "Pro", "Gemini limits, from a later part of the reply")
+let refused = google(#"[{"data":{"viewer":{"if_can_see_usage_limits":null}},"errors":[{"extensions":{"status":{"code":16}}}]}]"#)
+check((try? Parser.gemini(refused)) == .some(nil), "Gemini refusal is not a format error")
+for (body, name) in [("[]", "empty"), ("<html>", "web page"), (#"[{"data":{"viewer":{"other":1}}}]"#, "changed")] {
+    var failure: Failure?
+    do { _ = try Parser.gemini(Data(body.utf8)) } catch { failure = error as? Failure }
+    check(failure == .format, "Gemini \(name) reply is a format error")
+}
+check(Cookie.normalizeGemini("NID=1; __Secure-1PSID=x") != nil && Cookie.normalizeGemini("NID=1") == nil, "Gemini cookie")
+
 // Verdicts
 func verdict(_ session: Int, _ left: Double, week: Int = 5, weekLeft: Double = 145) -> Verdict {
     Verdict.make(Usage(session: Limit(percent: session, resetsAt: at(left)), week: Limit(percent: week, resetsAt: at(weekLeft))), now: now)

@@ -10,7 +10,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let nav = Navigation()
     /// The menu bar number follows Claude.
     private lazy var model = UsageModel(.claude, settings: settings, nav: nav)
-    private lazy var chatgpt = UsageModel(.chatgpt, settings: settings, nav: nav)
+    private lazy var accounts = [model] + [.chatgpt, .gemini].map { UsageModel($0, settings: settings, nav: nav) }
     private var item: NSStatusItem!
     private let popover = NSPopover()
     private let backdrop = NSView()
@@ -28,7 +28,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         item.button?.imagePosition = .imageLeading
 
-        let host = NSHostingController(rootView: RootView(nav: nav, claude: model, chatgpt: chatgpt, settings: settings, status: status))
+        let host = NSHostingController(rootView: RootView(nav: nav, accounts: accounts, settings: settings, status: status))
         host.sizingOptions = .preferredContentSize
         popover.contentViewController = host
         popover.behavior = .transient
@@ -38,16 +38,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         settings.onChange = { [weak self] in self?.applySettings() }
         installHotKeyHandler()
         applySettings()
-        model.start()
-        chatgpt.start()
+        accounts.forEach { $0.start() }
         checkStatus()
         // First run: show where to add the cookie. The item needs a moment to get its place.
-        if !model.connected, !chatgpt.connected { DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.toggle() } }
+        if !anyConnected { DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.toggle() } }
 
         let timer = Timer(timeInterval: 30, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                self?.model.tick()
-                self?.chatgpt.tick()
+                self?.accounts.forEach { $0.tick() }
                 self?.checkStatus()
             }
         }
@@ -55,11 +53,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         // Timers stop during sleep, so catch up straight away.
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
-                self?.model.tick()
-                self?.chatgpt.tick()
+                self?.accounts.forEach { $0.tick() }
             }
         }
     }
+
+    private var anyConnected: Bool { accounts.contains { $0.connected } }
 
     private func checkStatus() {
         guard Date().timeIntervalSince(statusTry) >= 300 else { return }
@@ -128,8 +127,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     @objc private func refreshNow() {
-        model.refresh()
-        chatgpt.refresh()
+        accounts.forEach { $0.refresh() }
     }
 
     // MARK: Popover
@@ -138,12 +136,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if popover.isShown { return popover.performClose(nil) }
         // A click on the item first closes the open popover; don't let the same click reopen it.
         guard Date().timeIntervalSince(closedAt) > 0.2, let button = item.button else { return }
-        model.now = Date()
-        chatgpt.now = Date()
+        accounts.forEach { $0.now = Date() }
         // Always open on Claude, except when the user left to copy a cookie and is coming back to paste it.
         if nav.screen != .cookie {
             nav.tab = .claude
-            nav.screen = model.connected || chatgpt.connected ? .usage : .cookie
+            nav.screen = anyConnected ? .usage : .cookie
         }
         NSApp.activate(ignoringOtherApps: true)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
@@ -167,7 +164,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func popoverDidClose(_ notification: Notification) {
         closedAt = Date()
         // Don't leave a pasted cookie sitting in the field.
-        for account in [model, chatgpt] where !account.loading { account.draft = "" }
+        for account in accounts where !account.loading { account.draft = "" }
     }
 
     // MARK: ⌘U

@@ -18,7 +18,8 @@ enum Snapshot {
             nav.tab = tab
             nav.screen = screen
             let model = UsageModel(.claude, settings: settings, nav: nav)
-            let chatgpt = UsageModel(.chatgpt, settings: settings, nav: nav)
+            let chatgpt = UsageModel(tab == .gemini ? .gemini : .chatgpt, settings: settings, nav: nav)
+            let accounts = [model, chatgpt] + (tab == .gemini ? [] : [UsageModel(.gemini, settings: settings, nav: nav)])
             let now = Date()
             model.connected = true
             model.expired = expired
@@ -36,7 +37,7 @@ enum Snapshot {
                 .map { Service(id: $0, name: $0, status: down && $0 == "Claude Code" ? "partial_outage" : "operational") }
             status.tracked = Set(status.services.map(\.id).dropLast())
 
-            let view = NSHostingView(rootView: RootView(nav: nav, claude: model, chatgpt: chatgpt, settings: settings, status: status))
+            let view = NSHostingView(rootView: RootView(nav: nav, accounts: accounts, settings: settings, status: status))
             view.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
             let window = NSWindow(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: false)
             window.contentView = view
@@ -61,5 +62,7 @@ enum Snapshot {
         shot("a-chatgpt-free", dark: false, tab: .chatgpt, chatgpt: Usage(session: limit(35, 400, 30 * 86400), plan: "Free", features: [.init(name: "Images", left: 3), .init(name: "File uploads", left: 2)]))
         shot("b-chatgpt-connect", tab: .chatgpt)
         shot("c-chatgpt-cookie", .cookie, tab: .chatgpt)
+        shot("d-gemini", tab: .gemini, chatgpt: Usage(session: limit(24, 2.5, Window.session), week: limit(38, 72, Window.week), plan: "Pro"))
+        shot("e-gemini-cookie", .cookie, tab: .gemini)
     }
 }

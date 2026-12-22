@@ -1,37 +1,17 @@
 import Foundation
 
-enum Provider: String, CaseIterable, Identifiable {
-    case claude = "Claude", chatgpt = "ChatGPT"
-    var id: String { rawValue }
-
-    /// Also the Keychain account name and the only host the cookie is sent to.
-    var host: String { self == .claude ? "claude.ai" : "chatgpt.com" }
-    /// What the limits are for: ChatGPT reports them for Codex, not for text chat.
-    var product: String { self == .claude ? "Claude" : "Codex" }
-    var alertKey: String { self == .claude ? "lastAlert" : "lastAlert.chatgpt" }
-
-    func normalize(_ raw: String) -> String? {
-        self == .claude ? Cookie.normalize(raw) : Cookie.normalizeChatGPT(raw)
+extension Provider {
+    func makeAPI() -> UsageAPI {
+        switch self {
+        case .claude: return ClaudeAPI()
+        case .chatgpt: return ChatGPTAPI()
+        case .gemini: return GeminiAPI()
+        }
     }
-
-    func makeAPI() -> UsageAPI { self == .claude ? ClaudeAPI() : ChatGPTAPI() }
 }
 
 protocol UsageAPI: AnyObject {
     func usage(cookie: String) async throws -> Usage
-}
-
-enum Failure: Error, Equatable {
-    case expired, offline, server(Int), format
-
-    func message(_ provider: Provider) -> String {
-        switch self {
-        case .expired: return "\(provider.rawValue) didn't accept this cookie. Copy a fresh one and try again."
-        case .offline: return "Couldn't reach \(provider.host). Check your connection."
-        case .server(let code): return "\(provider.host) answered with an error (\(code)). Try again in a few minutes."
-        case .format: return "\(provider.rawValue) changed its usage format, so the app needs an update."
-        }
-    }
 }
 
 /// Sends requests to one host only. Nothing here logs a cookie, token or response.
@@ -73,6 +53,8 @@ final class Web: NSObject, URLSessionTaskDelegate {
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
         // A web page instead of JSON is a block or an outage, not a bad cookie.
         let isJSON = response.mimeType?.contains("json") == true
+        let location = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Location") ?? ""
+        if location.contains("google.com/sorry") { throw Failure.verify }
         switch code {
         case 200 where isJSON: return data
         case 401, 300..<400: throw Failure.expired
@@ -126,5 +108,29 @@ final class ChatGPTAPI: UsageAPI {
                                            post: ["timezone_offset_min": -TimeZone.current.secondsFromGMT() / 60])
         usage.features = features.map(Parser.features) ?? []
         return usage
+    }
+}
+
+/// The private address behind gemini.google.com/usage. It can change without notice.
+final class GeminiAPI: UsageAPI {
+    private let web = Web(host: Provider.gemini.host)
+    /// Names the page's own saved query, "UsagePageQuery".
+    private static let signature = "2/5lDNmBrHIZkSoin7wYb4bP/STTnKMgWgTsrorauoKeg="
+    private static let variables = #"{"g1Request":{"entrypoints":["GEMINI_USAGE_SETTINGS_UPGRADE_BANNER"]},"workspaceRequest":{"recommendationsForSurfaceRequests":[]},"includeUsageLimits":true}"#
+
+    func usage(cookie: String) async throws -> Usage {
+        let safe = CharacterSet.alphanumerics
+        let query = "?query_signature=" + Self.signature.addingPercentEncoding(withAllowedCharacters: safe)!
+            + "&variables=" + Self.variables.addingPercentEncoding(withAllowedCharacters: safe)!
+        // A browser can be signed in to several Google accounts, and the first may not have Gemini.
+        for account in ["", "/u/1", "/u/2", "/u/3"] {
+            let data: Data
+            do {
+                data = try await web.load(account + "/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery" + query,
+                                          cookie: cookie, headers: ["Referer": "https://gemini.google.com/usage"])
+            } catch Failure.server(200) { throw Failure.expired } // the sign-in page
+            if let usage = try Parser.gemini(data) { return usage }
+        }
+        throw Failure.expired
     }
 }

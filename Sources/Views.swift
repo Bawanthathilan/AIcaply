@@ -13,8 +13,7 @@ struct Theme {
 
 struct RootView: View {
     @ObservedObject var nav: Navigation
-    let claude: UsageModel
-    let chatgpt: UsageModel
+    let accounts: [UsageModel]
     @ObservedObject var settings: Settings
     @ObservedObject var status: StatusModel
     @Environment(\.colorScheme) var scheme
@@ -22,7 +21,7 @@ struct RootView: View {
     var theme: Theme { scheme == .dark ? .dark : .light }
 
     var body: some View {
-        let model = nav.tab == .claude ? claude : chatgpt
+        let model = accounts.first { $0.provider == nav.tab } ?? accounts[0]
         Group {
             switch nav.screen {
             case .usage:
@@ -30,7 +29,7 @@ struct RootView: View {
                     TopBar(nav: nav, theme: theme)
                     UsageScreen(nav: nav, model: model, settings: settings, status: status, theme: theme)
                 }
-            case .settings: SettingsScreen(nav: nav, claude: claude, chatgpt: chatgpt, settings: settings, status: status, theme: theme)
+            case .settings: SettingsScreen(nav: nav, accounts: accounts, settings: settings, status: status, theme: theme)
             case .services: ServicesScreen(nav: nav, status: status, theme: theme)
             case .cookie: CookieScreen(nav: nav, model: model, theme: theme)
             }
@@ -323,9 +322,9 @@ struct UsageScreen: View {
             }
             if let usage = model.usage {
                 ForEach(usage.features) { feature in fact(feature.name, "\(feature.left) left") }
-                if let plan = usage.plan { fact("ChatGPT plan", plan) }
+                if let plan = usage.plan { fact("\(model.provider.rawValue) plan", plan) }
             }
-            if !chatGPT { services }
+            if model.provider == .claude { services }
             HStack {
                 Text(updated).foregroundColor(theme.muted).monospacedDigit().lineLimit(2)
                 Spacer()
@@ -375,10 +374,40 @@ struct UsageScreen: View {
 
 // MARK: - Settings
 
+struct SettingRow<Trailing: View>: View {
+    let title: String, note: String, theme: Theme, trailing: Trailing
+
+    var body: some View {
+        HStack(spacing: 16) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title).fontWeight(.medium)
+                Text(note).font(.system(size: 12)).foregroundColor(theme.muted)
+            }
+            Spacer(minLength: 0)
+            trailing
+        }
+    }
+}
+
+struct AccountRow: View {
+    let nav: Navigation
+    @ObservedObject var model: UsageModel
+    let theme: Theme
+
+    var body: some View {
+        SettingRow(title: "\(model.provider.rawValue) cookie",
+                   note: model.expired ? "Expired" : model.connected ? "Connected" : "Not added", theme: theme,
+                   trailing: Button(model.connected ? "Replace" : "Add") {
+                       nav.tab = model.provider
+                       nav.screen = .cookie
+                   }
+                   .buttonStyle(FilledButton(theme: theme)))
+    }
+}
+
 struct SettingsScreen: View {
     let nav: Navigation
-    @ObservedObject var claude: UsageModel
-    @ObservedObject var chatgpt: UsageModel
+    let accounts: [UsageModel]
     @ObservedObject var settings: Settings
     @ObservedObject var status: StatusModel
     let theme: Theme
@@ -387,8 +416,7 @@ struct SettingsScreen: View {
         VStack(alignment: .leading, spacing: 18) {
             Header(title: "Settings", theme: theme) { nav.screen = .usage }
             VStack(spacing: 12) {
-                account(claude)
-                account(chatgpt)
+                ForEach(accounts, id: \.provider) { AccountRow(nav: nav, model: $0, theme: theme) }
             }
             choice("Menu bar shows", BarStyle.allCases, settings.bar) { settings.bar = $0 }
             choice("Appearance", Look.allCases, settings.look) { settings.look = $0 }
@@ -408,25 +436,8 @@ struct SettingsScreen: View {
         }
     }
 
-    private func account(_ model: UsageModel) -> some View {
-        row("\(model.provider.rawValue) cookie", model.expired ? "Expired" : model.connected ? "Connected" : "Not added") {
-            Button(model.connected ? "Replace" : "Add") {
-                nav.tab = model.provider
-                nav.screen = .cookie
-            }
-            .buttonStyle(FilledButton(theme: theme))
-        }
-    }
-
     private func row<Trailing: View>(_ title: String, _ note: String, @ViewBuilder trailing: () -> Trailing) -> some View {
-        HStack(spacing: 16) {
-            VStack(alignment: .leading, spacing: 1) {
-                Text(title).fontWeight(.medium)
-                Text(note).font(.system(size: 12)).foregroundColor(theme.muted)
-            }
-            Spacer(minLength: 0)
-            trailing()
-        }
+        SettingRow(title: title, note: note, theme: theme, trailing: trailing())
     }
 
     private func toggle(_ title: String, _ note: String, _ on: Bool, _ set: @escaping (Bool) -> Void) -> some View {
@@ -497,20 +508,23 @@ struct CookieScreen: View {
                 nav.screen = .usage
             }
             VStack(alignment: .leading, spacing: 10) {
-                if claude {
+                switch model.provider {
+                case .claude:
                     step(1, "On claude.ai, open **Settings**, then **Usage**.")
                     step(2, "Press ⌥⌘I, choose the **Network** tab and reload the page.")
                     step(3, "Click the **usage** request and find **Cookie** under Request Headers.")
-                } else {
+                case .chatgpt:
                     step(1, "Sign in at chatgpt.com, then open its **session page** with the button below.")
                     step(2, "Press ⌥⌘I, choose the **Network** tab and reload the page.")
                     step(3, "Click the **session** request and find **Cookie** under Request Headers.")
+                case .gemini:
+                    step(1, "Sign in to Gemini, then open its **usage page** with the button below.")
+                    step(2, "Press ⌥⌘I, choose the **Network** tab and reload the page.")
+                    step(3, "Click the first request, **usage**, and find **Cookie** under Request Headers.")
                 }
                 step(4, "Copy the whole value and paste it here.")
             }
-            Button(claude ? "Open claude.ai" : "Open session page") {
-                NSWorkspace.shared.open(URL(string: claude ? "https://claude.ai/new#settings/usage" : "https://chatgpt.com/api/auth/session")!)
-            }
+            Button(page.label) { NSWorkspace.shared.open(URL(string: page.url)!) }
                 .buttonStyle(FilledButton(theme: theme))
             VStack(alignment: .leading, spacing: 6) {
                 Text("Session cookie").fontWeight(.medium)
@@ -529,7 +543,10 @@ struct CookieScreen: View {
                 .buttonStyle(FilledButton(theme: theme, primary: true))
                 .disabled(model.loading)
             Rule(theme: theme)
-            Text("Saved in your Mac's Keychain and sent only to \(model.provider.host). Anyone with this cookie can use your account, so never share it.")
+            Text("Saved in your Mac's Keychain and sent only to \(model.provider.host). "
+                + (model.provider == .gemini
+                    ? "This cookie opens your whole Google account, including Gmail and Drive, so never share it."
+                    : "Anyone with this cookie can use your account, so never share it."))
                 .foregroundColor(theme.muted).fixedSize(horizontal: false, vertical: true)
             if model.connected {
                 Button("Remove cookie from this Mac") { model.disconnect() }.buttonStyle(FilledButton(theme: theme))
@@ -537,7 +554,13 @@ struct CookieScreen: View {
         }
     }
 
-    private var claude: Bool { model.provider == .claude }
+    private var page: (label: String, url: String) {
+        switch model.provider {
+        case .claude: return ("Open claude.ai", "https://claude.ai/new#settings/usage")
+        case .chatgpt: return ("Open session page", "https://chatgpt.com/api/auth/session")
+        case .gemini: return ("Open usage page", "https://gemini.google.com/usage")
+        }
+    }
 
     private func step(_ number: Int, _ text: LocalizedStringKey) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
